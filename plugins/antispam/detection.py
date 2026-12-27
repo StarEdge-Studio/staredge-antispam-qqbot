@@ -3,14 +3,15 @@ from __future__ import annotations
 import asyncio
 import re
 from dataclasses import dataclass
+from ipaddress import IPv4Address
 from typing import Any
-from urllib.parse import urlparse
 
 import cv2
 import httpx
 import numpy as np
 from nonebot import logger
 from nonebot.adapters.onebot.v11 import Bot, GroupMessageEvent, Message, MessageSegment
+from tlds import tld_set
 
 from .config import RuleMode, config
 
@@ -31,20 +32,62 @@ class RuleHit:
         return f"{self.kind}{mode_name}-第{self.index}条"
 
 
-def _extract_domains(text: str) -> list[str]:
-    domains = []
-    url_pattern = re.compile(r"(?i)\b(?:https?://)?([a-z0-9][a-z0-9-]{0,62}(?:\.[a-z0-9][a-z0-9-]{0,62})+)\b")
-    for match in url_pattern.finditer(text):
-        host = match.group(1).lower().rstrip(".")
-        parsed = urlparse(host if "://" in host else f"//{host}")
-        domains.append((parsed.hostname or host).lower())
-    return domains
+# 按 ASCII 边界提取完整候选，中文紧邻链接时也能识别。
+_HOST_PATTERN = re.compile(
+    r"""
+    (?:
+        (?P<scheme>https?://|(?<![\w/])//)(?:[\w.%+-]+(?::[\w.%+-]*)?@)?
+      | (?<![\w.%+-])[\w.%+-]+@   # 跳过邮箱用户名
+      | (?<![\w./\\-])           # 排除路径中的文件名和残缺的域名
+      | (?<=\.\.\.)              # 英文省略号后可接域名
+    )
+    (?P<host>[a-z0-9-]+(?:\.[a-z0-9-]+)++)(?!\w)
+    """,
+    re.ASCII | re.IGNORECASE | re.VERBOSE,
+)
+_URL_TAIL = re.compile(r"\.?(?::[0-9]+)?[/?#][\w./~%+?=#&:@$*-]*")
 
 
 def _domain_matches(domain: str, rule: str) -> bool:
-    normalized = rule.lower().strip().lstrip(".")
+    normalized = rule.lower().strip().strip(".")
     # 域名规则按主域匹配，配置 example.com 可覆盖 a.example.com 等子域。
     return domain == normalized or domain.endswith(f".{normalized}")
+
+
+def _is_host(host: str, explicit_url: bool) -> bool:
+    if len(host) > 253:
+        return False
+    labels = host.split(".")
+    if any(len(label) > 63 or label.startswith("-") or label.endswith("-") for label in labels):
+        return False
+    if labels[-1].isdigit():
+        # 小数、日期和版本号不能当作地址，但仍检查合法的 IPv4。
+        if len(labels) != 4:
+            return False
+        try:
+            IPv4Address(host)
+        except ValueError:
+            return False
+        return True
+    # 内网等自定义后缀按配置识别，确保允许 safe.internal 时仍能检查 other.internal。
+    return explicit_url or labels[-1] in tld_set or labels[-1] in config.domain_suffixes
+
+
+def _extract_domains(text: str) -> list[str]:
+    domains = []
+    url_end = 0
+    for match in _HOST_PATTERN.finditer(text):
+        explicit_url = bool(match["scheme"])
+        # 路径、参数、片段里的文件名不再当作域名，内嵌的完整链接仍需检查。
+        if match.start() < url_end and not explicit_url:
+            continue
+        host = match["host"].lower()
+        if not _is_host(host, explicit_url):
+            continue
+        domains.append(host)
+        if match.end() >= url_end and (tail := _URL_TAIL.match(text, match.end())):
+            url_end = tail.end()
+    return domains
 
 
 def _match_list(text: str, items: tuple[str, ...], mode: RuleMode, kind: str) -> RuleHit | None:
@@ -62,6 +105,7 @@ def _match_list(text: str, items: tuple[str, ...], mode: RuleMode, kind: str) ->
 def _match_regex(text: str) -> RuleHit | None:
     if config.regex_mode == "off" or not config.regexes or not text.strip():
         return None
+    has_valid_pattern = False
     for index, pattern in enumerate(config.regexes, start=1):
         try:
             matched = re.search(pattern, text, re.IGNORECASE | re.MULTILINE)
@@ -69,25 +113,29 @@ def _match_regex(text: str) -> RuleHit | None:
             # 单条非法正则不应拖垮整个机器人，记录告警后跳过该规则。
             logger.warning(f"invalid antispam regex #{index}: {pattern!r}: {exc}")
             continue
+        has_valid_pattern = True
         if matched:
-            return RuleHit("regex", config.regex_mode, index, pattern, text) if config.regex_mode == "blacklist" else None
-    if config.regex_mode == "whitelist":
+            return (
+                RuleHit("regex", config.regex_mode, index, pattern, text) if config.regex_mode == "blacklist" else None
+            )
+    if config.regex_mode == "whitelist" and has_valid_pattern:
         return RuleHit("regex", config.regex_mode, 1, "<not in whitelist>", text)
     return None
 
 
 def _match_domains(text: str, kind: str = "域名") -> RuleHit | None:
-    domains = _extract_domains(text)
-    if not config.domains or not domains:
+    if not config.domains:
         return None
-    for domain in domains:
+    for domain in _extract_domains(text):
+        matched = False
         for index, rule in enumerate(config.domains, start=1):
             if _domain_matches(domain, rule):
                 if config.domain_mode == "blacklist":
                     return RuleHit(kind, config.domain_mode, index, rule, text)
-                return None
-    if config.domain_mode == "whitelist":
-        return RuleHit(kind, config.domain_mode, 1, "<not in whitelist>", text)
+                matched = True
+                break
+        if config.domain_mode == "whitelist" and not matched:
+            return RuleHit(kind, config.domain_mode, 1, "<not in whitelist>", text)
     return None
 
 
@@ -192,7 +240,7 @@ async def detect(bot: Bot, event: GroupMessageEvent) -> tuple[RuleHit | None, st
     texts, image_urls = await _extract_message(bot, event.message)
     visible_content = "\n".join(texts) or str(event.message)
     hit = _detect_text(texts)
-    if hit or not config.enable_qr or not image_urls:
+    if hit or not config.enable_qr or not config.domains or not image_urls:
         return hit, visible_content
 
     qr_texts: list[str] = []

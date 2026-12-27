@@ -45,6 +45,8 @@ uv sync
 uv run python main.py
 ```
 
+如果运行环境使用 SOCKS 代理，可用 `uv run --with socksio python main.py` 启动，确保 HTTPX 能创建下载二维码图片的客户端。
+
 也可以使用脚本入口：
 
 ```bash
@@ -62,7 +64,7 @@ uv run staredge-antispam-qqbot
 在已有 nonebot 项目中安装依赖：
 
 ```bash
-uv add nonebot-adapter-onebot httpx opencv-contrib-python-headless numpy
+uv add nonebot-adapter-onebot httpx opencv-contrib-python-headless numpy sqlalchemy tlds
 ```
 
 如果项目没有安装 nonebot2，也需要安装：
@@ -153,6 +155,15 @@ nonebot 负责运行机器人逻辑，OneBot 实现端负责连接 QQ。请确�
 - 拒绝再次加群，作为拉黑效果
 - 发送群消息和 @ 成员
 
+## 域名检测范围
+
+普通文本、合并转发和二维码内容使用相同的域名规则。配置 `example.com` 也会匹配 `a.example.com`。同一条消息里只要有一个域名不在已启用的白名单内，就会触发处置。
+
+- 裸域名按 [tlds](https://pypi.org/project/tlds/) 随包提供的顶级域名表和配置中的自定义后缀识别，检测时无需联网。带 `http://` 或 `https://` 的链接也会检查自定义域名。
+- 链接只检查主机名，路径、查询参数和片段中的文件名不参与匹配。参数中另一个完整链接的主机名仍会检查。邮箱只检查 `@` 后面的域名。
+- `0.3%，足够了`、`2026.12.27`、`v1.2.3`、`report.pdf` 和 `./main.py` 不会触发域名规则。关键词和正则仍按原文检测。
+- 裸写的 `file.zip`、`main.py` 等也可能是真实域名，`1.2.3.4` 也符合 IPv4 格式，仍会检查。讨论文件时可带上路径，例如 `./file.zip`。
+
 ## txt 规则文件
 
 配置项 `rules` 可写为列表：
@@ -167,7 +178,19 @@ rules = ["example.com", "bad.example"]
 rules = "lists/domain_blacklist.txt"
 ```
 
-txt 文件每行一条规则，空行和 `#` 开头的行会被忽略。
+txt 文件使用 UTF-8 编码，每行一条规则，空行和 `#` 开头的行会被忽略。相对路径以 `antispam.toml` 所在目录为准。
+
+如果指定的 txt 文件缺失，启动时会记录警告并跳过该组规则，其他规则继续生效。域名规则为空时也会跳过二维码识别。如果其他规则都已关闭，机器人将不会拦截消息。补回文件后需重启机器人。
+
+无效的正则会被跳过并记录警告。正则白名单中没有有效表达式时，会跳过该项检测。
+
+## 回归测试
+
+在项目根目录执行以下命令。测试使用临时配置，不连接 QQ。
+
+```bash
+uv run python -m unittest discover -s tests -v
+```
 
 ## 数据存储
 

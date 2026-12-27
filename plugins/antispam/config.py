@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import tomllib
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
 from typing import Any, Literal
 
+from nonebot import logger
 
 ROOT = Path.cwd()
 CONFIG_FILE = ROOT / "antispam.toml"
@@ -50,23 +52,35 @@ class Config:
     single_actions: tuple[str, ...]
     escalation: EscalationConfig
 
+    @cached_property
+    def domain_suffixes(self) -> frozenset[str]:
+        return frozenset(rule.lower().strip(".").rsplit(".", 1)[-1] for rule in self.domains)
+
 
 def _read_list(value: Any, base_dir: Path) -> tuple[str, ...]:
-    # TOML 中的 rules 既支持直接写列表，也支持写一个 txt 路径。
-    # 如果字符串不是有效文件路径，则按单条规则处理，避免配置写法过于死板。
     if value is None:
         return ()
     if isinstance(value, str):
+        value = value.strip()
+        if not value:
+            return ()
         path = Path(value)
+        is_file_rule = (
+            path.is_absolute() or path.suffix.lower() == ".txt" or value.startswith(("./", "../", ".\\", "..\\"))
+        )
         if not path.is_absolute():
             path = base_dir / path
-        if path.exists():
+        if path.is_file():
             return tuple(
                 line.strip()
-                for line in path.read_text(encoding="utf-8").splitlines()
+                for line in path.read_text(encoding="utf-8-sig").splitlines()
                 if line.strip() and not line.strip().startswith("#")
             )
-        return (value.strip(),) if value.strip() else ()
+        # 缺失的白名单文件不能当作唯一的白名单条目，否则所有域名都会违规。
+        if is_file_rule:
+            logger.warning(f"反垃圾规则文件不存在或不是普通文件，已跳过该组规则：{path}")
+            return ()
+        return (value,)
     if isinstance(value, list):
         return tuple(str(item).strip() for item in value if str(item).strip())
     raise TypeError(f"unsupported list/path value: {value!r}")

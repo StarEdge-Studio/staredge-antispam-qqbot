@@ -11,6 +11,7 @@ dependencies = [
     "opencv-contrib-python-headless>=4.10.0.84",
     "numpy>=1.26.0",
     "sqlalchemy>=2.0.0",
+    "tlds>=2026112100",
 ]
 
 [project.scripts]
